@@ -15,8 +15,9 @@ unread mail, which makes the console fetch its inbox. The lookup is fail-soft (e
 Other requests on the same endpoint (layouts in the RE note re-friends-requests.md; all ticket-validated):
 - 0xA00 / 0xA01 block / unblock, 48 bytes (header, u64 owner, u64 target): the target XUID is resolved through
   x360-xuacs and the account core's Block/Unblock is called; reply HTTP 200, empty body.
-- 0x581 / 0x582 / 0x580 / 0x207 game invites: validated, logged, empty 200 (`ponytail:` delivery to the recipient's
-  inbox comes with x360-xmessaging v0.2).
+- 0x581 / 0x582 / 0x580 / 0x207 game invites: validated, delivered to recipients' inboxes via x360-xmessaging's
+  internal API (`/internal/v1/deliver` as Type 3 `GAMEINVITE` with 0x0581 XNKID / attachment properties; `0x581`
+  accept/decline calls `/internal/v1/revoke` to clear the answered invite), fail-soft, empty 200.
 - 0x16 set / 0x17 get the 60-byte per-user presence data (stored in Postgres, `X360_XPNFRONT_DATABASE_URL`). 0x16 reply: request
   header with msg_len 4 + `u32 0`; 0x17 reply: header with msg_len 6+n + `u32 0, u16 n, u8[n]` (n 0 or 60).
 

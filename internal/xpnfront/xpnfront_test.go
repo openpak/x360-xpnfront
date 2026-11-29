@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -340,5 +341,117 @@ func TestStateEraseDropsOnlyThoseBlobs(t *testing.T) {
 	}
 	if len(st.Get(a)) != 0 || !bytes.Equal(st.Get(b), blob) {
 		t.Fatal("wrong blob erased")
+	}
+}
+
+func TestInviteDeliveryViaMessagingClient(t *testing.T) {
+	type deliverMsg struct {
+		Sender        string   `json:"sender"`
+		SenderAccount string   `json:"sender_account"`
+		Recipients    []string `json:"recipients"`
+		Context       uint64   `json:"context"`
+		Expire        uint16   `json:"expire"`
+		Type          uint8    `json:"type"`
+		Props         []byte   `json:"props"`
+	}
+	type revokeMsg struct {
+		Sender     string   `json:"sender"`
+		Recipients []string `json:"recipients"`
+		Type       uint8    `json:"type"`
+		Context    uint64   `json:"context"`
+	}
+	var delivered []deliverMsg
+	var revoked []revokeMsg
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Internal-Key") != "k" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/internal/v1/deliver":
+			var m deliverMsg
+			if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+				http.Error(w, "bad", http.StatusBadRequest)
+				return
+			}
+			delivered = append(delivered, m)
+			w.Write([]byte(`{"delivered":1}`))
+		case "/internal/v1/revoke":
+			var m revokeMsg
+			if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+				http.Error(w, "bad", http.StatusBadRequest)
+				return
+			}
+			revoked = append(revoked, m)
+			w.Write([]byte(`{"revoked":1}`))
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	h := &Handler{Social: &graph{}, IDs: ids{}, Mail: &UnreadClient{URL: srv.URL, Key: "k"}}
+	const sender = uint64(0x0009005f5139dadb)
+	const target1 = uint64(0x0009000000000002)
+	const target2 = uint64(0x0009000000000003)
+	xnkid := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	xnkidU64 := binary.LittleEndian.Uint64(xnkid)
+
+	// 0x582 (msg_type 0x3F3): game invite with XNKID to two recipients.
+	body3F3 := u64(xpHeader(0x3F3, 0x12+16), sender)
+	body3F3 = append(body3F3, xnkid...)
+	body3F3 = binary.LittleEndian.AppendUint16(body3F3, 2)
+	body3F3 = u64(u64(body3F3, target1), target2)
+	if out, err := h.presenceFriends(context.Background(), body3F3, fixtureUser); err != nil || len(out) != 0 {
+		t.Fatalf("0x3F3: %x %v", out, err)
+	}
+
+	// 0x580 (msg_type 0x417): invite with attachment props.
+	props, _ := hex.DecodeString("01000500c40600000003486900") // 1 prop (0x06C4 = "Hi")
+	body417 := u64(u64(xpHeader(0x417, uint32(0x1C+8+len(props))), sender), xnkidU64)
+	body417 = binary.LittleEndian.AppendUint32(body417, 1) // logon
+	body417 = binary.LittleEndian.AppendUint32(body417, 0)
+	body417 = binary.LittleEndian.AppendUint16(body417, 1)
+	body417 = binary.LittleEndian.AppendUint16(body417, uint16(len(props)))
+	body417 = u64(body417, target1)
+	body417 = append(body417, props...)
+	if out, err := h.presenceFriends(context.Background(), body417, fixtureUser); err != nil || len(out) != 0 {
+		t.Fatalf("0x417: %x %v", out, err)
+	}
+
+	// 0x207 (msg_type 0x416): single-target invite with attachment props.
+	body416 := u64(u64(xpHeader(0x416, uint32(0x26+len(props))), sender), target2)
+	body416 = binary.LittleEndian.AppendUint32(body416, 0)
+	body416 = binary.LittleEndian.AppendUint16(body416, uint16(len(props)))
+	body416 = append(body416, make([]byte, 16)...)
+	body416 = append(body416, props...)
+	if out, err := h.presenceFriends(context.Background(), body416, fixtureUser); err != nil || len(out) != 0 {
+		t.Fatalf("0x416: %x %v", out, err)
+	}
+
+	// 0x581 (msg_type 0x3F4): recipient answers (1 = accept) -> revokes invite in recipient inbox.
+	body3F4 := u64(u64(xpHeader(0x3F4, 0x1A), sender), target1)
+	body3F4 = append(body3F4, xnkid...)
+	body3F4 = binary.LittleEndian.AppendUint16(body3F4, 1)
+	if out, err := h.presenceFriends(context.Background(), body3F4, fixtureUser); err != nil || len(out) != 0 {
+		t.Fatalf("0x3F4: %x %v", out, err)
+	}
+
+	if len(delivered) != 3 {
+		t.Fatalf("delivered count %d, want 3", len(delivered))
+	}
+	if delivered[0].Type != 3 || delivered[0].SenderAccount != "owner" || len(delivered[0].Recipients) != 2 ||
+		delivered[0].Context != xnkidU64 || !bytes.Equal(delivered[0].Props, inviteXNKIDProps(xnkid)) {
+		t.Fatalf("0x3F3 delivery: %+v", delivered[0])
+	}
+	if delivered[1].Type != 3 || len(delivered[1].Recipients) != 1 || !bytes.Equal(delivered[1].Props, props) {
+		t.Fatalf("0x417 delivery: %+v", delivered[1])
+	}
+	if delivered[2].Type != 3 || len(delivered[2].Recipients) != 1 || delivered[2].Recipients[0] != "0009000000000003" || !bytes.Equal(delivered[2].Props, props) {
+		t.Fatalf("0x416 delivery: %+v", delivered[2])
+	}
+	if len(revoked) != 1 || revoked[0].Sender != "0009000000000002" || revoked[0].Recipients[0] != "0009005f5139dadb" ||
+		revoked[0].Type != 3 || revoked[0].Context != xnkidU64 {
+		t.Fatalf("0x3F4 revoke: %+v", revoked)
 	}
 }

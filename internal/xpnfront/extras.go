@@ -1,15 +1,16 @@
 package xpnfront
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
-	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -22,7 +23,12 @@ import (
 // hrNewMail is the per-user hr in a 0x2 reply that makes the console fetch its inbox.
 const hrNewMail = 0x001512F0
 
-const blobLen = 60 // the per-user presence blob (requests 0x16/0x17)
+const (
+	blobLen       = 60 // the per-user presence blob (requests 0x16/0x17)
+	msgTypeInvite = 3  // XAM inbox message type 3 (GAMEINVITE)
+	inviteExpire  = 60 // default invite lifetime in minutes
+	maxProps      = 0x3FF * 4
+)
 
 // Schema is the Postgres schema x360-xpnfront owns inside the x360 database.
 const Schema = "x360_xpnfront"
@@ -112,25 +118,48 @@ type Unreads interface {
 	Unread(ctx context.Context, xuid uint64) (int, error)
 }
 
-// UnreadClient asks x360-xmessaging's internal API. It fails soft: the caller
-// treats an error as "no mail" and the error is logged at most once a minute.
+// Invite is a game-invite delivery payload for x360-xmessaging's internal API.
+type Invite struct {
+	Sender        uint64
+	SenderAccount string
+	Recipients    []uint64
+	Context       uint64
+	Flags         uint32
+	Title         uint32
+	Expire        uint16
+	Type          uint8
+	Props         []byte
+}
+
+// InviteMail is optionally implemented by Handler.Mail (UnreadClient implements it)
+// to deliver and revoke game invites in x360-xmessaging.
+type InviteMail interface {
+	Deliver(ctx context.Context, inv Invite) error
+	Revoke(ctx context.Context, sender uint64, recipients []uint64, msgType uint8, msgCtx uint64) error
+}
+
+// UnreadClient talks to x360-xmessaging's internal API (unread counts and invite
+// delivery/revocation). It fails soft: the caller logs errors and keeps serving.
 type UnreadClient struct {
 	URL, Key string
 	HTTP     *http.Client
 }
 
-func (c *UnreadClient) Unread(ctx context.Context, xuid uint64) (int, error) {
-	hc := c.HTTP
-	if hc == nil {
-		hc = &http.Client{Timeout: 2 * time.Second}
+func (c *UnreadClient) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
 	}
+	return &http.Client{Timeout: 2 * time.Second}
+}
+
+func (c *UnreadClient) Unread(ctx context.Context, xuid uint64) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		strings.TrimRight(c.URL, "/")+"/internal/v1/unread?xuid="+url.QueryEscape(fmt.Sprintf("%016x", xuid)), nil)
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("X-Internal-Key", c.Key)
-	resp, err := hc.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -146,6 +175,132 @@ func (c *UnreadClient) Unread(ctx context.Context, xuid uint64) (int, error) {
 		return out.Unread, nil
 	}
 	return strconv.Atoi(strings.TrimSpace(string(body)))
+}
+
+func (c *UnreadClient) postJSON(ctx context.Context, path string, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.URL, "/")+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Internal-Key", c.Key)
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: HTTP %d", path, resp.StatusCode)
+	}
+	return nil
+}
+
+func hexXUIDs(xs []uint64) []string {
+	out := make([]string, 0, len(xs))
+	for _, x := range xs {
+		if x>>48 == 9 {
+			out = append(out, fmt.Sprintf("%016x", x))
+		}
+	}
+	return out
+}
+
+// Deliver posts an invite to x360-xmessaging's /internal/v1/deliver.
+func (c *UnreadClient) Deliver(ctx context.Context, inv Invite) error {
+	recips := hexXUIDs(inv.Recipients)
+	if len(recips) == 0 || inv.Sender>>48 != 9 {
+		return nil
+	}
+	return c.postJSON(ctx, "/internal/v1/deliver", struct {
+		Sender        string   `json:"sender"`
+		SenderAccount string   `json:"sender_account,omitempty"`
+		Recipients    []string `json:"recipients"`
+		Context       uint64   `json:"context,omitempty"`
+		Flags         uint32   `json:"flags,omitempty"`
+		Title         uint32   `json:"title,omitempty"`
+		Expire        uint16   `json:"expire,omitempty"`
+		Type          uint8    `json:"type"`
+		Props         []byte   `json:"props,omitempty"`
+	}{
+		Sender:        fmt.Sprintf("%016x", inv.Sender),
+		SenderAccount: inv.SenderAccount,
+		Recipients:    recips,
+		Context:       inv.Context,
+		Flags:         inv.Flags,
+		Title:         inv.Title,
+		Expire:        inv.Expire,
+		Type:          inv.Type,
+		Props:         inv.Props,
+	})
+}
+
+// Revoke removes matching invites via x360-xmessaging's /internal/v1/revoke.
+func (c *UnreadClient) Revoke(ctx context.Context, sender uint64, recipients []uint64, msgType uint8, msgCtx uint64) error {
+	recips := hexXUIDs(recipients)
+	if len(recips) == 0 || sender>>48 != 9 {
+		return nil
+	}
+	return c.postJSON(ctx, "/internal/v1/revoke", struct {
+		Sender     string   `json:"sender"`
+		Recipients []string `json:"recipients"`
+		Type       uint8    `json:"type"`
+		Context    uint64   `json:"context,omitempty"`
+	}{
+		Sender:     fmt.Sprintf("%016x", sender),
+		Recipients: recips,
+		Type:       msgType,
+		Context:    msgCtx,
+	})
+}
+
+func (h *Handler) deliverInvite(ctx context.Context, inv Invite) {
+	im, ok := h.Mail.(InviteMail)
+	if !ok || len(hexXUIDs(inv.Recipients)) == 0 {
+		return
+	}
+	if err := im.Deliver(ctx, inv); err != nil {
+		h.log().Warn("invite delivery failed", "sender", fmt.Sprintf("%016x", inv.Sender), "recipients", len(inv.Recipients), "err", err)
+	}
+}
+
+func (h *Handler) revokeInvite(ctx context.Context, sender uint64, recipients []uint64, msgType uint8, msgCtx uint64) {
+	im, ok := h.Mail.(InviteMail)
+	if !ok || len(hexXUIDs(recipients)) == 0 || sender>>48 != 9 {
+		return
+	}
+	if err := im.Revoke(ctx, sender, recipients, msgType, msgCtx); err != nil {
+		h.log().Warn("invite revoke failed", "sender", fmt.Sprintf("%016x", sender), "recipients", len(recipients), "err", err)
+	}
+}
+
+// inviteXNKIDProps encodes XAM's Type-3 property table carrying property 0x0581
+// (type 5 = u64 blob, tag 0x81) with the 8-byte session XNKID.
+func inviteXNKIDProps(xnkid []byte) []byte {
+	b := make([]byte, 16)
+	binary.LittleEndian.PutUint16(b[0:], 1)      // nprops
+	binary.LittleEndian.PutUint16(b[2:], 8)      // nbytes
+	binary.LittleEndian.PutUint16(b[4:], 0x0581) // prop_id
+	binary.LittleEndian.PutUint16(b[6:], 0)      // offset in blob
+	copy(b[8:16], xnkid[:8])
+	return b
+}
+
+// validProps returns b when it is a well-formed XAM property table, nil otherwise.
+func validProps(b []byte) []byte {
+	if len(b) < 4 || len(b) > maxProps {
+		return nil
+	}
+	np := int(binary.LittleEndian.Uint16(b))
+	nb := int(binary.LittleEndian.Uint16(b[2:]))
+	if len(b) != 4+4*np+nb {
+		return nil
+	}
+	return append([]byte(nil), b...)
 }
 
 // hasMail is fail-soft: any error means no flag.
@@ -219,52 +374,111 @@ func (h *Handler) other(ctx context.Context, e []byte, users map[uint64]string) 
 			return nil, true, deny(503, "social service unavailable")
 		}
 		return nil, true, nil
-	// ponytail: invite delivery to the recipient's inbox comes with x360-xmessaging v0.2 (all four invite ids)
 	case 0x3F4: // 0x581 invite answer: header, u64 user, u64 inviter, xnkid 8, u16 answer
 		if len(e) != 58 {
 			return nil, true, deny(400, "invalid invite answer")
 		}
-		if _, err := onTicket(le.Uint64(e[0x20:])); err != nil {
+		user := le.Uint64(e[0x20:])
+		if _, err := onTicket(user); err != nil {
 			return nil, true, err
 		}
-		h.log().Info("invite answer", "user", le.Uint64(e[0x20:]), "inviter", le.Uint64(e[0x28:]), "answer", le.Uint16(e[0x38:]))
-	case 0x3F3: // 0x582 invite revoke: header, u64 user, xnkid 8, u16 n, u64[n]
+		inviter := le.Uint64(e[0x28:])
+		xnkid := le.Uint64(e[0x30:])
+		answer := le.Uint16(e[0x38:])
+		if answer != 0 {
+			h.revokeInvite(ctx, inviter, []uint64{user}, msgTypeInvite, xnkid)
+		}
+		h.log().Info("invite answer", "user", user, "inviter", inviter, "answer", answer)
+	case 0x3F3: // 0x582 game invite with XNKID to 1..100 xuids: header, u64 user, xnkid 8, u16 n, u64[n]
 		if err := need(0x32); err != nil {
 			return nil, true, err
 		}
 		n := int(le.Uint16(e[0x30:]))
 		if n < 1 || n > 100 || len(e) != 0x32+8*n {
-			return nil, true, deny(400, "invalid invite revoke")
+			return nil, true, deny(400, "invalid invite")
 		}
-		if _, err := onTicket(le.Uint64(e[0x20:])); err != nil {
+		sender := le.Uint64(e[0x20:])
+		acct, err := onTicket(sender)
+		if err != nil {
 			return nil, true, err
 		}
-		h.log().Info("invite revoke", "user", le.Uint64(e[0x20:]), "targets", n, "first", le.Uint64(e[0x32:]))
-	case 0x417: // 0x580 invite to <=100 xuids: header, u64, u64, u32 logon, u32, u16 n, u16, u64[n], ...
+		recips := make([]uint64, n)
+		for i := 0; i < n; i++ {
+			recips[i] = le.Uint64(e[0x32+8*i:])
+		}
+		xnkid := e[0x28:0x30]
+		h.deliverInvite(ctx, Invite{
+			Sender:        sender,
+			SenderAccount: acct,
+			Recipients:    recips,
+			Context:       le.Uint64(xnkid),
+			Expire:        inviteExpire,
+			Type:          msgTypeInvite,
+			Props:         inviteXNKIDProps(xnkid),
+		})
+		h.log().Info("invite", "user", sender, "targets", n, "first", recips[0])
+	case 0x417: // 0x580 invite with attachment to <=100 xuids: header, u64, u64, u32 logon, u32, u16 n, u16, u64[n], [props]
 		if err := need(0x40); err != nil {
 			return nil, true, err
 		}
 		a, b := le.Uint64(e[0x20:]), le.Uint64(e[0x28:])
-		if users[a] == "" && users[b] == "" {
+		var sender, msgCtx uint64
+		var acct string
+		switch {
+		case users[a] != "":
+			sender, acct, msgCtx = a, users[a], b
+		case users[b] != "":
+			sender, acct, msgCtx = b, users[b], a
+		default:
 			return nil, true, deny(403, "user is not on tunnel ticket")
 		}
 		n := int(le.Uint16(e[0x38:]))
 		if n > 100 || len(e) < 0x3C+8*n {
 			return nil, true, deny(400, "invalid invite")
 		}
+		recips := make([]uint64, n)
+		for i := 0; i < n; i++ {
+			recips[i] = le.Uint64(e[0x3C+8*i:])
+		}
+		if n > 0 {
+			h.deliverInvite(ctx, Invite{
+				Sender:        sender,
+				SenderAccount: acct,
+				Recipients:    recips,
+				Context:       msgCtx,
+				Expire:        inviteExpire,
+				Type:          msgTypeInvite,
+				Props:         validProps(e[0x3C+8*n:]),
+			})
+		}
 		first := uint64(0)
 		if n > 0 {
-			first = le.Uint64(e[0x3C:])
+			first = recips[0]
 		}
 		h.log().Info("invite", "u1", a, "u2", b, "logon", le.Uint32(e[0x30:]), "targets", n, "first", first)
-	case 0x416: // 0x207 invite to one xuid: header, u64 user, u64 target, u32, ...
+	case 0x416: // 0x207 invite to one xuid: header, u64 user, u64 target, u32, [u16 attachLen, u8[16], props]
 		if err := need(0x34); err != nil {
 			return nil, true, err
 		}
-		if _, err := onTicket(le.Uint64(e[0x20:])); err != nil {
+		sender := le.Uint64(e[0x20:])
+		acct, err := onTicket(sender)
+		if err != nil {
 			return nil, true, err
 		}
-		h.log().Info("invite", "user", le.Uint64(e[0x20:]), "target", le.Uint64(e[0x28:]), "field", le.Uint32(e[0x30:]))
+		target := le.Uint64(e[0x28:])
+		var props []byte
+		if len(e) > 0x46 {
+			props = validProps(e[0x46:])
+		}
+		h.deliverInvite(ctx, Invite{
+			Sender:        sender,
+			SenderAccount: acct,
+			Recipients:    []uint64{target},
+			Expire:        inviteExpire,
+			Type:          msgTypeInvite,
+			Props:         props,
+		})
+		h.log().Info("invite", "user", sender, "target", target, "field", le.Uint32(e[0x30:]))
 	case 0x42F: // 0x16 set blob: header, u64 user, u16 n, u8[n]
 		if err := need(0x2A); err != nil {
 			return nil, true, err

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.5.0 (2026-11-29)
+
+- Game-invite delivery (card #112): `0x582` (`0x3F3`), `0x580` (`0x417`) and `0x207` (`0x416`) now deliver Type-3
+  `GAMEINVITE` messages (carrying the `0x0581` session XNKID or attachment properties) into recipients' inboxes via
+  `x360-xmessaging` v0.4.0 (`POST /internal/v1/deliver` over existing `X360_XMESSAGING_INTERNAL_URL`/`_KEY`), and
+  `0x581` (`0x3F4`) accept/decline clears the answered invite via `POST /internal/v1/revoke`. Fail-soft: empty 200
+  is always returned to the console.
+
 ## v0.4.0 (2026-11-04)
 
 - Account erasure (card #120). `DELETE /internal/accounts/{account_id}/data` with `Authorization: Bearer $ACCOUNT_ERASE_KEY` on a separate listener `ERASE_ADDR` (default `:9099`, container network only, never published; not served while the key is unset). Reply `{"service":"x360-xpnfront","rows":N}`; one `account erased` log line per erasure. Deletes the account's presence blob (XUID from x360-xuacs, existing settings).
