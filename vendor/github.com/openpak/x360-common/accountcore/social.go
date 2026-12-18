@@ -10,6 +10,7 @@ import (
 type Friend struct {
 	AccountID   string
 	DisplayName string
+	IsOfficial  bool
 }
 
 // ListFriends returns accepted friendships. Requests remain separate core data.
@@ -42,7 +43,7 @@ func (c *Client) socialList(ctx context.Context, method, account string) ([]Frie
 		if f.str(1) == "" {
 			return nil, errors.New("account core: social entry has no account id")
 		}
-		out = append(out, Friend{AccountID: f.str(1), DisplayName: f.str(2)})
+		out = append(out, Friend{AccountID: f.str(1), DisplayName: f.str(2), IsOfficial: f.num(5) == 1})
 	}
 	return out, nil
 }

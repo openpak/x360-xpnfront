@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/openpak/x360-common/accountcore"
 	"github.com/openpak/x360-common/pgstate"
 )
 
@@ -370,6 +371,9 @@ func (h *Handler) other(ctx context.Context, e []byte, users map[uint64]string) 
 			err = h.Social.Unblock(ctx, owner, account)
 		}
 		if err != nil {
+			if accountcore.IsPermissionDenied(err) {
+				return nil, true, deny(403, "official account cannot be blocked")
+			}
 			h.log().Error("block change failed", "type", le.Uint32(e), "err", err)
 			return nil, true, deny(503, "social service unavailable")
 		}

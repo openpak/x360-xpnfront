@@ -226,6 +226,7 @@ func (h *Handler) friendSnapshot(ctx context.Context, account string) (*friendSn
 		s.blocks = append(s.blocks, xuid)
 	}
 	seen := make(map[string]bool)
+	var officialFriends []friendRecord
 	for _, f := range friends {
 		if f.AccountID == account || seen[f.AccountID] || blocked[f.AccountID] {
 			continue
@@ -245,7 +246,12 @@ func (h *Handler) friendSnapshot(ctx context.Context, account string) (*friendSn
 		if !nativeName(name) {
 			return nil, errors.New("invalid native friend gamertag")
 		}
-		s.friends = append(s.friends, friendRecord{xuid, name, 0})
+		rec := friendRecord{xuid, name, 0}
+		if f.IsOfficial {
+			officialFriends = append(officialFriends, rec)
+		} else {
+			s.friends = append(s.friends, rec)
+		}
 	}
 	incoming, err := h.Social.ListIncomingRequests(ctx, account)
 	if err != nil {
@@ -270,6 +276,14 @@ func (h *Handler) friendSnapshot(ctx context.Context, account string) (*friendSn
 			}
 			s.friends = append(s.friends, friendRecord{xuid, name, byte(status + 1)})
 		}
+	}
+	// Include official friends (e.g. PakkaOfficial) only while under Xbox 360's
+	// native 100-friend cap so a full human friend list is never evicted or rejected.
+	for _, rec := range officialFriends {
+		if len(s.friends) >= 100 {
+			break
+		}
+		s.friends = append(s.friends, rec)
 	}
 	if len(s.friends) > 100 || len(s.blocks) > 250 {
 		return nil, errors.New("social graph exceeds native Xbox 360 limits")

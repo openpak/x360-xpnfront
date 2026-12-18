@@ -64,10 +64,11 @@ type Link struct {
 
 // gRPC status codes the callers care about.
 const (
-	CodeNotFound        = 5
-	CodeAlreadyExists   = 6
-	CodeFailedPrecond   = 9
-	CodeUnauthenticated = 16
+	CodeNotFound         = 5
+	CodeAlreadyExists    = 6
+	CodePermissionDenied = 7
+	CodeFailedPrecond    = 9
+	CodeUnauthenticated  = 16
 )
 
 // Error is a non-OK gRPC status.
@@ -84,6 +85,12 @@ func (e *Error) Error() string {
 func IsNotFound(err error) bool {
 	var e *Error
 	return errors.As(err, &e) && e.Code == CodeNotFound
+}
+
+// IsPermissionDenied reports a gRPC PermissionDenied.
+func IsPermissionDenied(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == CodePermissionDenied
 }
 
 // Client talks to one account core. Zero timeout means 5 seconds per call.
